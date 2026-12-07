@@ -121,8 +121,9 @@ public static synchronized GemmaEngine get() {
                 Collections.emptyList(),
                 Collections.emptyMap());
         String text = send(message, 1024);
+        // 转写正文属隐私内容，只打长度和耗时，不打原文
         Log.i(TAG, "transcribe " + wav.getName() + " in "
-                + (System.currentTimeMillis() - startedAt) + " ms: " + text);
+                + (System.currentTimeMillis() - startedAt) + " ms, len=" + (text == null ? 0 : text.length()));
         return text;
     }
 
@@ -337,6 +338,7 @@ public static synchronized GemmaEngine get() {
     }
 
     private String send(Message message, int maxOutputToken) throws Exception {
+        lastUsedAt = System.currentTimeMillis();
         // 每条都开新会话：批处理之间不该互相污染上下文
         Conversation conversation = engine.createConversation(new ConversationConfig());
         try {
@@ -344,10 +346,8 @@ public static synchronized GemmaEngine get() {
                     message, Collections.emptyMap(), null, null, null, maxOutputToken, null, null);
             if (reply == null || reply.getContents() == null) return "";
             String raw = String.valueOf(reply.getContents());
-            Log.i(TAG, "raw reply: " + raw.substring(0, Math.min(300, raw.length())).replace('\n', ' '));
             String cleaned = clean(raw);
-            Log.i(TAG, "cleaned len=" + cleaned.length() + " head=" 
-                    + cleaned.substring(0, Math.min(100, cleaned.length())).replace('\n', ' '));
+            lastUsedAt = System.currentTimeMillis();
             return cleaned;
         } finally {
             try {
@@ -391,6 +391,34 @@ public static synchronized GemmaEngine get() {
         } catch (Throwable ignored) {
         }
         engine = null;
+        Log.i(TAG, "engine released");
+    }
+
+    /** 一批整理完多久没人用模型就卸载（约 3GB 常驻内存是录音进程被系统首选杀掉的原因） */
+    private static final long IDLE_RELEASE_MS = 10 * 60_000L;
+    private static final android.os.Handler MAIN = new android.os.Handler(android.os.Looper.getMainLooper());
+    /** 最近一次开始/结束推理的时刻；推理进行中 close() 不会被触发 */
+    private volatile long lastUsedAt;
+
+    private final Runnable releaseCheck = new Runnable() {
+        @Override public void run() {
+            if (System.currentTimeMillis() - lastUsedAt < IDLE_RELEASE_MS) {
+                MAIN.postDelayed(this, IDLE_RELEASE_MS);
+                return;
+            }
+            if (RecorderService.recording || RecorderService.syncing) {
+                MAIN.postDelayed(this, IDLE_RELEASE_MS);
+                return;
+            }
+            close();
+            MemoryEmbedder.close();
+        }
+    };
+
+    /** 批处理结束后调用：闲置 IDLE_RELEASE_MS 且没在录音/整理时卸载 Gemma 与嵌入模型 */
+    public void scheduleRelease(Context context) {
+        MAIN.removeCallbacks(releaseCheck);
+        MAIN.postDelayed(releaseCheck, IDLE_RELEASE_MS);
     }
 
     /** 模型放在 App 私有外部目录，方便 adb push，也不用申请存储权限 */
