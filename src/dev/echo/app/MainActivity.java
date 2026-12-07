@@ -101,6 +101,8 @@ public class MainActivity extends Activity implements RecorderService.Listener {
     private boolean todosExpanded = false;
     private boolean memoriesExpanded = false;
     private boolean recordsExpanded = false;
+    /** 首页活动时间轴看的是哪一天：0 今天 / 1 昨天 / 2 前天 */
+    private int activityDayOffset = 0;
     private android.animation.ObjectAnimator pulseAnim;
     private boolean lastRenderedRecording = false;
 
@@ -565,79 +567,198 @@ public class MainActivity extends Activity implements RecorderService.Listener {
                 reviewCount > 0 ? reviewCount + " 条待复核" : memPreview, () -> showTab(1)));
         homeBody.addView(cardWrap(quick));
 
-        // 活动摘要（用户唯一看到的单位：做了什么 + 提取了几件事）
+        // 活动时间轴（用户唯一看到的单位：什么时候 + 做了什么）
+        // 产品规则：一条活动只对应一个「时刻」，跨度确实超过 3 分钟才显示区间；
+        // 同一场录音里时间相同的重复卡片先合并，避免三条卡片顶着同一个 17:49。
         homeBody.addView(spacer(16));
-        homeBody.addView(Ui.sectionLabel(this, "今天做了什么"));
+        SimpleDateFormat dayFmt = new SimpleDateFormat("yyyy-MM-dd", Locale.CHINA);
+        String todayKey = dayFmt.format(new Date());
+        String[] dayLabels = {"今天", "昨天", "前天"};
+        Calendar cal = Calendar.getInstance();
+        String selectedDayKey = dayFmt.format(activityDay(activityDayOffset));
+        homeBody.addView(Ui.sectionLabel(this,
+                activityDayOffset == 0 ? "今天做了什么"
+                        : activityDayOffset == 1 ? "昨天做了什么" : "前天做了什么"));
         homeBody.addView(spacer(6));
-        
-        // 日期选择条
+
+        // 日期选择条（真的能切，原来只画了三个标签）
         LinearLayout dateBar = new LinearLayout(this);
         dateBar.setOrientation(LinearLayout.HORIZONTAL);
         dateBar.setPadding(0, 0, 0, dp(4));
-        SimpleDateFormat dayFmt = new SimpleDateFormat("yyyy-MM-dd", Locale.CHINA);
-        String todayKey = dayFmt.format(new Date());
-        Calendar cal = Calendar.getInstance();
-        String[] labels = {"今天", "昨天", "前天"};
-        for (int di = 0; di < labels.length; di++) {
+        List<Model.ActivityBlock> allActivities = mergeDuplicateActivities(store.activities());
+        for (int di = 0; di < dayLabels.length; di++) {
+            final int offset = di;
             Calendar c = (Calendar) cal.clone();
             c.add(Calendar.DAY_OF_YEAR, -di);
             String dk = dayFmt.format(c.getTime());
             boolean has = false;
-            for (Model.ActivityBlock b : store.activities()) {
-                if (dayFmt.format(new Date(b.startTime)).equals(dk)) { has = true; break; }
+            for (Model.ActivityBlock b : allActivities) {
+                if (dk.equals(blockDayKey(b))) { has = true; break; }
             }
-            boolean sel = di == 0; // 简化：只选今天
-            TextView chip = Ui.text(MainActivity.this, labels[di],
+            boolean sel = di == activityDayOffset;
+            TextView chip = Ui.text(MainActivity.this, dayLabels[di],
                     sel ? PRIMARY : has ? TEXT_HI : TEXT_LOW, Ui.Size.CAP, sel);
             chip.setPadding(dp(14), dp(6), dp(14), dp(6));
             chip.setBackground(Ui.pill(MainActivity.this, dp(14),
                     sel ? PRIMARY_SOFT : Color.TRANSPARENT));
+            chip.setOnClickListener(v -> {
+                activityDayOffset = offset;
+                recordsExpanded = false;
+                render();
+            });
             dateBar.addView(chip);
-            if (di < labels.length - 1) dateBar.addView(spacer(4));
+            if (di < dayLabels.length - 1) dateBar.addView(spacer(4));
         }
         homeBody.addView(dateBar);
         homeBody.addView(spacer(6));
-        
-        List<Model.ActivityBlock> activities = store.activities();
+
+        List<Model.ActivityBlock> activities = new ArrayList<>();
+        for (Model.ActivityBlock b : allActivities) {
+            if (selectedDayKey.equals(blockDayKey(b))) activities.add(b);
+        }
+        // 最近的在最上面
+        activities.sort((a, b) -> Long.compare(b.startTime, a.startTime));
         if (activities.isEmpty()) {
-            homeBody.addView(emptyCard("正在聆听",
-                    "你说的话会自动变成待办和记忆，不需要手动操作。"));
+            homeBody.addView(emptyCard(activityDayOffset == 0 ? "正在聆听" : "这一天没有记录",
+                    activityDayOffset == 0
+                            ? "你说的话会自动变成待办和记忆，不需要手动操作。"
+                            : "换一天看看，或者回到今天。"));
             return;
         }
-        SimpleDateFormat timeFmt = new SimpleDateFormat("HH:mm", Locale.CHINA);
         int shown = recordsExpanded ? activities.size() : Math.min(5, activities.size());
-        for (int i = activities.size() - 1; i >= activities.size() - shown && i >= 0; i--) {
+        for (int i = 0; i < shown; i++) {
             Model.ActivityBlock block = activities.get(i);
-            LinearLayout card = card();
-            // 时间范围 + 摘要
-            String timeRange = "🕐 " + timeFmt.format(new Date(block.startTime))
-                    + " – " + timeFmt.format(new Date(block.endTime));
-            TextView time = Ui.text(this, timeRange, TEXT_LOW, Ui.Size.CAP, true);
-            card.addView(time);
-            TextView summary = Ui.text(this, block.summary, TEXT_HI, Ui.Size.SUB, false);
-            summary.setPadding(0, dp(4), 0, 0);
-            card.addView(summary);
-            // 提取计数
-            if (block.todoCount > 0 || block.memoryCount > 0) {
-                TextView counts = Ui.text(this,
-                        (block.todoCount > 0 ? "✓ " + block.todoCount + " 待办" : "")
-                        + (block.todoCount > 0 && block.memoryCount > 0 ? "  " : "")
-                        + (block.memoryCount > 0 ? "✨ " + block.memoryCount + " 记忆" : ""),
-                        PRIMARY, Ui.Size.CAP, false);
-                counts.setPadding(0, dp(4), 0, 0);
-                card.addView(counts);
-            }
-            homeBody.addView(cardWrap(card));
+            homeBody.addView(cardWrap(activityCard(block)));
             homeBody.addView(spacer(8));
         }
         if (activities.size() > 5) {
             TextView more = Ui.text(this,
-                    recordsExpanded ? "收起" : "展开全部 " + activities.size() + " 个活动  ›",
+                    recordsExpanded ? "收起" : "展开全部 " + activities.size() + " 条  ›",
                     PRIMARY, Ui.Size.SUB, false);
             more.setPadding(dp(2), dp(8), 0, 0);
             more.setOnClickListener(v -> { recordsExpanded = !recordsExpanded; render(); });
             homeBody.addView(more);
         }
+    }
+
+    /** 首页活动卡：时间锚点 + 标题 + 一句话 + 产出计数 */
+    private LinearLayout activityCard(Model.ActivityBlock block) {
+        LinearLayout card = card();
+        LinearLayout head = new LinearLayout(this);
+        head.setGravity(Gravity.CENTER_VERTICAL);
+        TextView timeView = Ui.text(this, activityTimeLabel(block), PRIMARY, Ui.Size.CAP, true);
+        timeView.setBackground(Ui.pill(this, dp(10), PRIMARY_SOFT));
+        timeView.setPadding(dp(8), dp(2), dp(8), dp(2));
+        head.addView(timeView);
+        String span = activitySpanHint(block);
+        if (!span.isEmpty()) {
+            TextView spanView = Ui.text(this, span, TEXT_LOW, Ui.Size.CAP, false);
+            spanView.setPadding(dp(8), 0, 0, 0);
+            head.addView(spanView);
+        }
+        card.addView(head);
+
+        String title = block.title == null ? "" : block.title.trim();
+        String summary = block.summary == null ? "" : block.summary.trim();
+        if (!title.isEmpty()) {
+            TextView titleView = Ui.text(this, title, TEXT_HI, Ui.Size.BODY, true);
+            titleView.setPadding(0, dp(6), 0, 0);
+            card.addView(titleView);
+        }
+        if (!summary.isEmpty() && !summary.equals(title)) {
+            TextView summaryView = Ui.text(this, summary, title.isEmpty() ? TEXT_HI : TEXT_MID,
+                    Ui.Size.SUB, title.isEmpty());
+            summaryView.setPadding(0, dp(4), 0, 0);
+            card.addView(summaryView);
+        }
+        StringBuilder counts = new StringBuilder();
+        if (block.todoCount > 0) counts.append("✓ ").append(block.todoCount).append(" 条待办");
+        if (block.memoryCount > 0) {
+            if (counts.length() > 0) counts.append("   ");
+            counts.append("✨ ").append(block.memoryCount).append(" 条新记忆");
+        }
+        if (counts.length() > 0) {
+            TextView countsView = Ui.text(this, counts.toString(), PRIMARY, Ui.Size.CAP, false);
+            countsView.setPadding(0, dp(6), 0, 0);
+            card.addView(countsView);
+        }
+        return card;
+    }
+
+    /**
+     * 时间标签：
+     *  - 一分钟内的活动就是一个时刻：「17:51」
+     *  - 真的持续了一段时间才显示区间：「17:51–18:02」（今天不重复写日期）
+     *  - 昨天/更早带上日期，避免和今天的时间混淆
+     */
+    private String activityTimeLabel(Model.ActivityBlock block) {
+        SimpleDateFormat hm = new SimpleDateFormat("HH:mm", Locale.CHINA);
+        String start = hm.format(new Date(block.startTime));
+        String end = hm.format(new Date(Math.max(block.endTime, block.startTime)));
+        String body = start.equals(end) || block.endTime - block.startTime < 3 * 60_000L
+                ? start : start + "–" + end;
+        String today = new SimpleDateFormat("yyyy-MM-dd", Locale.CHINA).format(new Date());
+        String day = blockDayKey(block);
+        if (today.equals(day)) return body;
+        Calendar yesterday = Calendar.getInstance();
+        yesterday.add(Calendar.DAY_OF_YEAR, -1);
+        if (new SimpleDateFormat("yyyy-MM-dd", Locale.CHINA).format(yesterday.getTime()).equals(day)) {
+            return "昨天 " + body;
+        }
+        return new SimpleDateFormat("M月d日", Locale.CHINA).format(new Date(block.startTime)) + " " + body;
+    }
+
+    /** 跨度提示：只有超过 5 分钟才写「约 N 分钟」，否则留空，别让一行字全是时间 */
+    private String activitySpanHint(Model.ActivityBlock block) {
+        long span = block.endTime - block.startTime;
+        if (span < 5 * 60_000L) return "";
+        long minutes = Math.round(span / 60_000.0);
+        if (minutes < 60) return "约 " + minutes + " 分钟";
+        return "约 " + (minutes / 60) + " 小时" + (minutes % 60 > 0 ? (minutes % 60) + " 分钟" : "");
+    }
+
+    private String blockDayKey(Model.ActivityBlock block) {
+        if (block.dateKey != null && !block.dateKey.isEmpty()) return block.dateKey;
+        return new SimpleDateFormat("yyyy-MM-dd", Locale.CHINA).format(new Date(block.startTime));
+    }
+
+    private Date activityDay(int offset) {
+        Calendar c = Calendar.getInstance();
+        c.add(Calendar.DAY_OF_YEAR, -offset);
+        return c.getTime();
+    }
+
+    /**
+     * 合并「同一场录音 + 起点相差不到 90 秒 + 同标题」的重复活动，
+     * 这是老版本留下的脏数据（每个话题都顶着会话起点）。
+     */
+    private List<Model.ActivityBlock> mergeDuplicateActivities(List<Model.ActivityBlock> source) {
+        List<Model.ActivityBlock> sorted = new ArrayList<>(source);
+        sorted.sort((a, b) -> Long.compare(a.startTime, b.startTime));
+        List<Model.ActivityBlock> result = new ArrayList<>();
+        for (Model.ActivityBlock block : sorted) {
+            Model.ActivityBlock target = null;
+            for (Model.ActivityBlock kept : result) {
+                boolean sameSession = kept.sessionId != null && kept.sessionId.equals(block.sessionId);
+                boolean nearStart = Math.abs(kept.startTime - block.startTime) < 90_000L;
+                String t1 = kept.title == null ? "" : kept.title;
+                String t2 = block.title == null ? "" : block.title;
+                if (sameSession && nearStart && t1.equals(t2)) { target = kept; break; }
+            }
+            if (target == null) {
+                result.add(block);
+                continue;
+            }
+            if (block.summary != null && !block.summary.isEmpty()
+                    && (target.summary == null || !target.summary.contains(block.summary))) {
+                target.summary = (target.summary == null || target.summary.isEmpty())
+                        ? block.summary : target.summary + "；" + block.summary;
+            }
+            target.todoCount += block.todoCount;
+            target.memoryCount += block.memoryCount;
+            target.endTime = Math.max(target.endTime, block.endTime);
+        }
+        return result;
     }
 
     private void todaySpacer() {
