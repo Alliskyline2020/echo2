@@ -76,7 +76,6 @@ public class MainActivity extends Activity implements RecorderService.Listener {
 
     private Store store;
     private int currentTab = 0;
-    private boolean syncing = false;
     private long lastSyncAt = 0;
     private String playingSegmentId;
     private MediaPlayer player;
@@ -89,11 +88,15 @@ public class MainActivity extends Activity implements RecorderService.Listener {
     private String searchQuery = "";
     private volatile float[] queryVector;
     private volatile String queryVectorFor = "";
-    private volatile boolean searching = false;
+    /** 搜索防抖 + 单线程串行执行；generation 用来丢弃已经过期的结果 */
+    private final android.os.Handler searchHandler = new android.os.Handler(android.os.Looper.getMainLooper());
+    private final Runnable searchRunnable = this::renderMemoryList;
+    private static final java.util.concurrent.ExecutorService searchExecutor =
+            java.util.concurrent.Executors.newSingleThreadExecutor(r -> new Thread(r, "echo-semantic-search"));
+    private volatile int searchGeneration = 0;
     private LinearLayout[] tabButtons;
     private ImageView[] tabIcons;
-    private TextView[] tabLabels;
-    private volatile boolean enrolling = false;
+    private TextView[] tabLabels;    private volatile boolean enrolling = false;
     private boolean materialExpanded = false;
     private boolean todosExpanded = false;
     private boolean memoriesExpanded = false;
@@ -130,20 +133,40 @@ public class MainActivity extends Activity implements RecorderService.Listener {
         handleIntent(intent);
     }
 
+    /**
+     * Activity 是桌面入口、必然导出，所以动作类 intent 必须带本机调试令牌才生效：
+     * 否则任意应用都能发 stop 关掉录音，或用 calltest 伪造转写往待办库里塞东西。
+     * 令牌首次生成时打到 logcat（adb logcat -s echo-dbg），或用 `adb shell run-as dev.echo.app` 取。
+     */
+    private boolean debugAllowed(Intent intent) {
+        android.content.SharedPreferences prefs = getSharedPreferences("echo_call", MODE_PRIVATE);
+        String token = prefs.getString("debug_token", null);
+        if (token == null) {
+            token = java.util.UUID.randomUUID().toString();
+            prefs.edit().putString("debug_token", token).apply();
+            Log.i("echo-dbg", "debug token: " + token);
+        }
+        return token.equals(intent.getStringExtra("token"));
+    }
+
     private void handleIntent(Intent intent) {
         if (intent == null || intent.getAction() == null) return;
+        if (!debugAllowed(intent)) {
+            Log.w("echo-dbg", "拒绝未带调试令牌的动作: " + intent.getAction());
+            return;
+        }
         switch (intent.getAction()) {
             case "record": startRecording(); break;
             case "stop": stopRecording(); break;
             case "sync": syncNow(); break;
             case "calltest":
-                // 调试：注入任意通话转写（adb: -es text "..."）
+                // 调试：注入任意通话转写（adb: -es text "..." -es token <令牌>）
                 String callText = intent.getStringExtra("text");
                 if (callText == null || callText.isEmpty()) {
                     callText = "王总您好，明天上午九点我去你们公司签合同。好的小李，合同文件我们这边准备好，"
                             + "另外麻烦你周五之前把样品先寄给我们。到时候细节我们电话里再对一遍。";
                 }
-                CallLink.ingestText(this, callText);
+                CallLink.enqueueText(this, callText);
                 Toast.makeText(this, "已注入测试通话转写", Toast.LENGTH_SHORT).show();
                 break;
             default: break;
@@ -667,7 +690,9 @@ public class MainActivity extends Activity implements RecorderService.Listener {
             head.setGravity(Gravity.CENTER_VERTICAL);
             head.addView(Ui.text(this, timeStr, TEXT_LOW, Ui.Size.CAP, true));
             String state = "transcribing".equals(segment.state) ? " 整理中…"
-                    : "failed".equals(segment.state) ? " 失败（自动重试）" : " 待整理";
+                    : "missing".equals(segment.state) ? " 录音已清理"
+                    : "failed".equals(segment.state) ? (segment.attempts >= 5 ? " 整理失败" : " 失败（自动重试）")
+                    : " 待整理";
             TextView stateView = Ui.text(this, state,
                     "failed".equals(segment.state) ? DANGER : TEXT_LOW, Ui.Size.CAP, false);
             stateView.setPadding(dp(8), 0, 0, 0);
@@ -722,7 +747,14 @@ public class MainActivity extends Activity implements RecorderService.Listener {
                 @Override public void onTextChanged(CharSequence s, int a, int b, int c) { }
                 @Override public void afterTextChanged(Editable editable) {
                     searchQuery = editable.toString().trim();
-                    renderMemoryList();
+                    // 300ms 防抖：以前每敲一个字就起一条线程、算一次 768 维向量
+                    searchHandler.removeCallbacks(searchRunnable);
+                    if (searchQuery.isEmpty()) {
+                        searchGeneration++;
+                        renderMemoryList();
+                    } else {
+                        searchHandler.postDelayed(searchRunnable, 300);
+                    }
                 }
             });
         } else {
@@ -779,13 +811,22 @@ public class MainActivity extends Activity implements RecorderService.Listener {
             list.addView(section("记忆复核", reviewCard));
         }
 
+        final boolean filtering = !searchQuery.isEmpty();
+        final List<Model.MemoryItem> candidates = new ArrayList<>();
+        final List<Model.MemoryItem> keywordHits = new ArrayList<>();
         List<Model.MemoryItem> matched = new ArrayList<>();
         List<Model.MemoryItem> material = new ArrayList<>();
+        String needle = searchQuery.toLowerCase(Locale.CHINA);
         for (Model.MemoryItem item : memories) {
             if ("deleted".equals(item.status)) continue;
-            boolean hit = searchQuery.isEmpty()
-                    || searchable(item).contains(searchQuery.toLowerCase(Locale.CHINA));
-            if (!hit) continue;
+            boolean keyword = filtering && searchable(item).contains(needle);
+            if (filtering) {
+                // 语义搜索的候选是全部记忆：以前先按关键词筛一遍再算相似度，
+                // 关键词没命中的根本进不了候选，「意思相近也能搜到」从来没有生效过
+                candidates.add(item);
+                if (keyword) keywordHits.add(item);
+                continue;
+            }
             if ("material".equals(item.kind)) material.add(item);
             else matched.add(item);
         }
@@ -817,76 +858,102 @@ public class MainActivity extends Activity implements RecorderService.Listener {
             }
             list.addView(section("素材（环境内容，不产生待办）", materialCard));
         }
-        if (matched.isEmpty() && due.isEmpty()) {
-            list.addView(card(Ui.text(this, searchQuery.isEmpty()
-                    ? "你的偏好和习惯会自动沉淀在这里" : "没有匹配的记忆", TEXT_LOW, Ui.Size.SUB, false)));
-            return;
-        }
-        if (searchQuery.isEmpty()) {
-            for (int i = matched.size() - 1; i >= 0; i--) {
-                list.addView(cardWrap(memoryCard(matched.get(i), false, 0)));
+        if (filtering) {
+            if (!MemoryEmbedder.available(this)) {
+                // 没装嵌入模型：退化为纯关键词搜索，有多少显示多少
+                for (int i = keywordHits.size() - 1; i >= 0; i--) {
+                    list.addView(cardWrap(memoryCard(keywordHits.get(i), false, 0)));
+                }
+                if (keywordHits.isEmpty()) {
+                    list.addView(card(Ui.text(this, "没有匹配的记忆（未安装语义模型，只按关键词搜）",
+                            TEXT_LOW, Ui.Size.SUB, false)));
+                }
+                return;
             }
-            return;
-        }
-
-        list.addView(card(Ui.text(this, "正在按语义匹配「" + searchQuery + "」…", TEXT_LOW, Ui.Size.SUB, false)));
-        final List<Model.MemoryItem> candidates = new ArrayList<>(matched);
-        searching = true;
-        new Thread(() -> {
-            float[] qv = null;
-            try {
-                if (MemoryEmbedder.available(this)) {
+            if (candidates.isEmpty()) {
+                list.addView(card(Ui.text(this, "没有匹配的记忆", TEXT_LOW, Ui.Size.SUB, false)));
+                return;
+            }
+            list.addView(card(Ui.text(this, "正在按语义匹配「" + searchQuery + "」…",
+                    TEXT_LOW, Ui.Size.SUB, false)));
+            final int generation = ++searchGeneration;
+            final long rankedAt = now;
+            searchExecutor.execute(() -> {
+                float[] queryVec = null;
+                try {
+                    // 查询向量按原串缓存；同一个词翻页、展开素材时不重算
                     if (!searchQuery.equals(queryVectorFor)) {
                         queryVector = MemoryEmbedder.embed(this, searchQuery, null);
                         queryVectorFor = searchQuery;
                     }
-                    qv = queryVector;
+                    queryVec = queryVector;
+                } catch (Throwable error) {
+                    Log.w("echo-search", "query embed failed: " + error);
                 }
-            } catch (Throwable error) {
-                Log.w("echo-search", "query embed failed: " + error);
-            }
-            final float[] queryVec = qv;
-            List<Model.MemoryItem> ranked = new ArrayList<>(candidates);
-            Map<String, Float> scores = new java.util.HashMap<>();
-            Map<String, Boolean> semanticHit = new java.util.HashMap<>();
-            for (Model.MemoryItem item : ranked) {
-                float kw = searchable(item).contains(searchQuery.toLowerCase(Locale.CHINA)) ? 1f : 0f;
-                float recency = (float) (1.0 / (1.0 + (now - item.lastConfirmedAt) / (30f * 86400_000L)));
-                float sem = 0;
-                if (queryVec != null) {
-                    try {
-                        float[] itemVec = item.embedding != null
-                                ? MemoryEmbedder.dequantize(item.embedding)
-                                : MemoryEmbedder.embed(this, item.subject + " " + item.value, null);
-                        if (item.embedding == null) {
-                            item.embedding = MemoryEmbedder.quantize(itemVec);
-                            store.updateMemory(item);
+                final List<Model.MemoryItem> ranked = new ArrayList<>();
+                final Map<String, Float> scores = new java.util.HashMap<>();
+                final Map<String, Boolean> semanticHit = new java.util.HashMap<>();
+                final String query = searchQuery;
+                final float[] qv = queryVec;
+                for (Model.MemoryItem item : candidates) {
+                    float kw = searchable(item).contains(query.toLowerCase(Locale.CHINA)) ? 1f : 0f;
+                    float recency = (float) (1.0 / (1.0 + (rankedAt - item.lastConfirmedAt) / (30f * 86400_000L)));
+                    float sem = 0;
+                    boolean keep = kw > 0f;
+                    if (qv != null) {
+                        try {
+                            float[] itemVec = item.embedding != null
+                                    ? MemoryEmbedder.dequantize(item.embedding)
+                                    : MemoryEmbedder.embed(this, item.subject + " " + item.value, null);
+                            if (item.embedding == null) {
+                                item.embedding = MemoryEmbedder.quantize(itemVec);
+                                store.updateMemory(item);
+                            }
+                            sem = Math.max(0, MemoryEmbedder.cosine(qv, itemVec));
+                        } catch (Throwable error) {
+                            Log.w("echo-search", "embed failed: " + error);
                         }
-                        sem = Math.max(0, MemoryEmbedder.cosine(queryVec, itemVec));
-                    } catch (Throwable error) {
-                        Log.w("echo-search", "embed failed: " + error);
                     }
+                    // 相似度够高才算「意思相近」命中；不够的只靠关键词或干脆不显示
+                    if (sem >= SEMANTIC_HIT) keep = true;
+                    if (!keep) continue;
+                    float score = 0.55f * sem + 0.25f * kw + 0.12f * recency + 0.08f * item.confidence;
+                    ranked.add(item);
+                    scores.put(item.id, score);
+                    semanticHit.put(item.id, sem >= SEMANTIC_HIT && kw == 0f);
                 }
-                float score = 0.55f * sem + 0.25f * kw + 0.12f * recency + 0.08f * item.confidence;
-                scores.put(item.id, score);
-                semanticHit.put(item.id, sem > 0.5f && kw == 0f);
-            }
-            ranked.sort((a, b) -> Float.compare(
-                    scores.getOrDefault(b.id, 0f), scores.getOrDefault(a.id, 0f)));
-            searching = false;
-            runOnUiThread(() -> {
-                if (!searchQuery.equals(queryVectorFor)) return;
-                LinearLayout resultList = memoryBody.findViewWithTag("memory-list");
-                if (resultList == null) return;
-                resultList.removeAllViews();
-                for (Model.MemoryItem item : ranked) {
-                    resultList.addView(cardWrap(memoryCard(item,
-                            semanticHit.getOrDefault(item.id, false),
-                            scores.getOrDefault(item.id, 0f))));
-                }
+                ranked.sort((a, b) -> Float.compare(
+                        scores.getOrDefault(b.id, 0f), scores.getOrDefault(a.id, 0f)));
+                runOnUiThread(() -> {
+                    // 用户已经改了搜索词：这批结果过期，直接丢弃
+                    if (generation != searchGeneration) return;
+                    LinearLayout resultList = memoryBody.findViewWithTag("memory-list");
+                    if (resultList == null) return;
+                    resultList.removeAllViews();
+                    if (ranked.isEmpty()) {
+                        resultList.addView(card(Ui.text(this, "没有匹配的记忆", TEXT_LOW, Ui.Size.SUB, false)));
+                        return;
+                    }
+                    for (Model.MemoryItem item : ranked) {
+                        resultList.addView(cardWrap(memoryCard(item,
+                                semanticHit.getOrDefault(item.id, false),
+                                scores.getOrDefault(item.id, 0f))));
+                    }
+                });
             });
-        }, "echo-semantic-search").start();
+            return;
+        }
+        if (matched.isEmpty() && due.isEmpty()) {
+            list.addView(card(Ui.text(this, "你的偏好和习惯会自动沉淀在这里", TEXT_LOW, Ui.Size.SUB, false)));
+            return;
+        }
+        for (int i = matched.size() - 1; i >= 0; i--) {
+            list.addView(cardWrap(memoryCard(matched.get(i), false, 0)));
+        }
     }
+
+    /** 语义命中门槛（cosine）：int8 量化后的向量，0.45 左右是「确实在讲同一件事」 */
+    private static final float SEMANTIC_HIT = 0.45f;
 
     private LinearLayout memoryCard(Model.MemoryItem item, boolean semanticHit, float score) {
         boolean superseded = "superseded".equals(item.status);
@@ -1083,6 +1150,7 @@ public class MainActivity extends Activity implements RecorderService.Listener {
             } else {
                 todo.done = true;
                 store.updateTodo(todo);
+                ReminderAlarm.cancel(this, todo); // 勾了完成就撤掉到点闹钟，不再空唤醒一次
                 render();
             }
         });
@@ -1244,9 +1312,9 @@ public class MainActivity extends Activity implements RecorderService.Listener {
     }
 
     private void syncNow() {
-        Log.i("echo-sync", "syncNow 触发 syncing=" + syncing);
-        if (syncing) return;
-        syncing = true;
+        Log.i("echo-sync", "syncNow 触发 RecorderService.syncing=" + RecorderService.syncing);
+        if (RecorderService.syncing) return;
+        RecorderService.syncing = true;
         Log.i("echo-sync", "整理线程启动");
         setStatus("正在整理…");
         new Thread(() -> {
@@ -1264,7 +1332,8 @@ public class MainActivity extends Activity implements RecorderService.Listener {
             } catch (Throwable error) {
                 runOnUiThread(() -> setStatus("部分录音稍后会自动重试"));
             } finally {
-                syncing = false;
+                RecorderService.syncing = false;
+                GemmaEngine.get().scheduleRelease(this);
             }
         }, "echo-sync").start();
     }
@@ -1404,7 +1473,7 @@ public class MainActivity extends Activity implements RecorderService.Listener {
     }
 
     private void autoSyncIfDue() {
-        if (syncing) return;
+        if (RecorderService.syncing) return;
         // 常驻聆听模式下 recording 恒为 true——整理由服务的攒批触发（BATCH_TRIGGER_MS），
         // 这里只在「未在录音」时兜底（例如服务被杀后重开 App）
         if (System.currentTimeMillis() - lastSyncAt < SYNC_COOLDOWN_MS) return;
