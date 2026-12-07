@@ -45,7 +45,6 @@ public final class RecorderService extends Service implements Vad.Sink {
     private AudioRecord audioRecord;
     private Thread captureThread;
     private volatile boolean running = false;
-    private volatile boolean syncing = false;
 
     private final Vad vad = new Vad(); // 降级用
     private SileroVad sileroVad;
@@ -76,11 +75,9 @@ public final class RecorderService extends Service implements Vad.Sink {
                     recording = false;
                     vad.finish(RecorderService.this, System.currentTimeMillis());
                     store.endSession();
-                    try { if (captureThread != null) captureThread.join(2000); } catch (InterruptedException ignored) { }
                 }
-                startForeground(NOTIFICATION_ID, buildNotification("通话中，回声让麦"));
-                try { if (audioRecord != null) { audioRecord.stop(); audioRecord.release(); } } catch (Throwable ignored) { }
-                audioRecord = null;
+                // AudioRecord 只由采集线程自己释放；主线程不 join、不 stop，避免卡界面和双重释放
+                fg("通话中，回声让麦");
             }
             @Override public void onCallEnd() {
                 // 恢复采集由 CallLink 发送 start 动作完成
@@ -92,20 +89,87 @@ public final class RecorderService extends Service implements Vad.Sink {
     @Override
     public int onStartCommand(Intent intent, int flags, int startId) {
         String action = intent != null ? intent.getAction() : "start";
-        if ("stop".equals(action)) {
+        // 只要经 startForegroundService 拉起，5 秒内必须先挂前台通知，否则系统直接杀进程。
+        // 所以无条件先挂，再按动作分流（麦克风打不开、时段外暂停都不例外）。
+        fg("回声");
+        if ("stop".equals(action) || "pause".equals(action)) {
+            // pause（快捷磁贴）与 stop 等价：真停采集并停服务，否则麦克风会继续采
             stopCapture();
+            return START_NOT_STICKY;
+        }
+        if ("callIngest".equals(action)) {
+            runCallIngestAsync(intent);
+            return START_NOT_STICKY;
+        }
+        if ("digest".equals(action)) {
+            // 回顾由前台服务保活跑模型；本来在录音就继续录，跑完不停服
+            if (!running && ReminderAlarm.shouldListen(this)) startCapture();
+            runDigestAsync();
             return START_NOT_STICKY;
         }
         startCapture();
         return START_STICKY;
     }
 
+    /** 挂前台通知：录音中用 microphone 类型，纯推理用 dataSync 类型（后台拉起时系统才放行） */
+    private void fg(String text) {
+        Notification notification = buildNotification(text);
+        try {
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+                startForeground(NOTIFICATION_ID, notification,
+                        recording ? android.content.pm.ServiceInfo.FOREGROUND_SERVICE_TYPE_MICROPHONE
+                                : android.content.pm.ServiceInfo.FOREGROUND_SERVICE_TYPE_DATA_SYNC);
+            } else {
+                startForeground(NOTIFICATION_ID, notification);
+            }
+        } catch (Throwable error) {
+            Log.w(TAG, "fg type rejected: " + error);
+            try {
+                startForeground(NOTIFICATION_ID, notification);
+            } catch (Throwable fatal) {
+                Log.e(TAG, "startForeground failed", fatal);
+                stopSelf();
+            }
+        }
+    }
+
+    private void stopServiceIfIdle() {
+        if (!recording && !syncing) {
+            stopForeground(true);
+            stopSelf();
+        }
+    }
+
+    /** 通话挂断后的吸收 / 调试注入：su 拷库 + 大模型推理都在这里的服务线程做，绝不碰主线程 */
+    private void runCallIngestAsync(Intent intent) {
+        if (syncing) return;
+        syncing = true;
+        long since = intent.getLongExtra("since", 0L);
+        String text = intent.getStringExtra("text");
+        Thread thread = new Thread(() -> {
+            try {
+                if (text != null) {
+                    CallLink.ingestText(this, "[通话] ", text);
+                } else {
+                    CallLink.ingest(this, since, null);
+                }
+            } catch (Throwable error) {
+                Log.w(TAG, "call ingest failed", error);
+            } finally {
+                syncing = false;
+                stopServiceIfIdle();
+            }
+        }, "echo-call");
+        thread.start();
+    }
+
     private void startCapture() {
         if (running) return;
-        // 聆听时段门：仅白天/手动暂停时，服务在但不采集（通知显示待机）
+        // 聆听时段门：暂停时服务不常驻（否则守夜见「服务还在」就不再拉起，到点永不恢复）
         if (!ReminderAlarm.shouldListen(this)) {
-            startForeground(NOTIFICATION_ID, buildNotification("聆听已暂停（时段外）"));
+            fg("聆听已暂停（点磁贴或到时段自动恢复）");
             setStatus("聆听已暂停");
+            stopServiceIfIdle();
             return;
         }
         int minBuffer = AudioRecord.getMinBufferSize(
@@ -125,13 +189,18 @@ public final class RecorderService extends Service implements Vad.Sink {
         try {
             audioRecord = new AudioRecord(audioSource,
                     Vad.SAMPLE_RATE, AudioFormat.CHANNEL_IN_MONO,
-                    AudioFormat.ENCODING_PCM_16BIT, Math.max(minBuffer * 2, Vad.FRAME_SAMPLES * 8));
+                    // 缓冲给到约 1 秒：段尾要写盘/算声纹，160ms 的最小缓冲在慢存储上会溢出丢音
+                    AudioFormat.ENCODING_PCM_16BIT, Math.max(minBuffer * 4, Vad.FRAME_SAMPLES * 50));
         } catch (Throwable error) {
             setStatus("打不开麦克风：" + error.getMessage());
+            stopServiceIfIdle();
             return;
         }
         if (audioRecord.getState() != AudioRecord.STATE_INITIALIZED) {
             setStatus("麦克风初始化失败");
+            try { audioRecord.release(); } catch (Throwable ignored) { }
+            audioRecord = null;
+            stopServiceIfIdle();
             return;
         }
 
@@ -143,7 +212,7 @@ public final class RecorderService extends Service implements Vad.Sink {
             if (!sileroVad.init(this)) sileroVad = null; // 模型不存在则降级
         }
         sessionId = store.startSession().id;
-        startForeground(NOTIFICATION_ID, buildNotification("正在记录"));
+        fg("正在记录");
         setStatus("正在记录");
 
         captureThread = new Thread(this::captureLoop, "echo-capture");
@@ -157,6 +226,8 @@ public final class RecorderService extends Service implements Vad.Sink {
     private long lastSpeechAtMs = System.currentTimeMillis();
     private long lastSegmentEndAtMs = 0;
     private static final long MERGE_GAP_MS = 3000; // 间隔 <3s 的段合并
+    /** 有积压时，静默多久整理一批 */
+    private static final long IDLE_BATCH_MS = 30_000L;
 
     private static boolean batchRmsExceeds(short[] buf, int len, double threshold) {
         if (len <= 0) return false;
@@ -248,7 +319,8 @@ public final class RecorderService extends Service implements Vad.Sink {
 
     private void stopCapture() {
         if (!running) {
-            stopSelf();
+            // 整理线程还在跑就让它跑完，别把前台保活抽掉
+            stopServiceIfIdle();
             return;
         }
         running = false;
@@ -258,17 +330,16 @@ public final class RecorderService extends Service implements Vad.Sink {
         // 关键：整理期间保持前台服务。StepOS 会冻结后台进程（实测把推理冻死在半路），
         // 只有"可感知"的前台通知能保住进程——所以通知从"正在记录"切到"正在整理"，
         // 整理完成后才停服务。
-        startForeground(NOTIFICATION_ID, buildNotification("正在整理录音…"));
+        fg("正在整理录音…");
         setStatus("已停止，开始整理");
-        try {
-            if (captureThread != null) captureThread.join(2000);
-        } catch (InterruptedException ignored) {
-        }
         runBatchAsync();
     }
 
     /** 守夜自检用：进程里是否已有一份采集服务 */
     private static volatile boolean alive = false;
+
+    /** 进程内唯一整理锁：Activity 的「立即整理」和服务攒批共用，避免两边同时跑同一批 */
+    public static volatile boolean syncing = false;
 
     public static boolean serviceRunning() {
         return alive;
@@ -278,21 +349,38 @@ public final class RecorderService extends Service implements Vad.Sink {
     private long lastSeenAudioAtMs;
 
     
-    /** 清理 7 天前的已完成录音文件 */
+    /**
+     * 数据瘦身：① 录音文件过 7 天即删；② 文件已不在的段不再重试；③ 30 天前的段连同转写一起清掉
+     * （否则 sessions.json 只增不减，首页越渲染越卡）。
+     */
     private void cleanOldRecordings() {
         try {
             File dir = new File(getFilesDir(), "segments");
-            if (!dir.isDirectory()) return;
-            long cutoff = System.currentTimeMillis() - 7 * 86400_000L;
-            int n = 0;
-            for (File f : dir.listFiles()) {
-                if (f.isFile() && f.lastModified() < cutoff) { f.delete(); n++; }
+            long fileCutoff = System.currentTimeMillis() - 7 * 86400_000L;
+            if (dir.isDirectory()) {
+                int n = 0;
+                for (File f : dir.listFiles()) {
+                    if (f.isFile() && f.lastModified() < fileCutoff) { f.delete(); n++; }
+                }
+                if (n > 0) Log.i(TAG, "清理 " + n + " 个过期录音");
             }
-            if (n > 0) Log.i(TAG, "清理 " + n + " 个过期录音");
+            int dropped = store.dropDeadSegments();
+            int pruned = store.pruneSegments(System.currentTimeMillis() - 30L * 86400_000L);
+            if (dropped + pruned > 0) Log.i(TAG, "清理失效段 " + dropped + "，清理 30 天前的段 " + pruned);
         } catch (Throwable e) { Log.w(TAG, "录音清理失败", e); }
     }
 
+    /** 段处理专用单线程：写盘、声纹、整文件 JSON 都在这里，不占采集线程 */
+    private static final java.util.concurrent.ExecutorService SEGMENT_WORKER =
+            java.util.concurrent.Executors.newSingleThreadExecutor(r -> new Thread(r, "echo-segment"));
+
+    /** VAD 回调（在采集线程上）：只做拷贝转发，马上返回，否则录音缓冲只有 160ms 会丢音频 */
     public void onSegment(short[] samples, int length, long startedAtMs) {
+        final String sid = sessionId;
+        SEGMENT_WORKER.execute(() -> handleSegment(samples, length, startedAtMs, sid));
+    }
+
+    private void handleSegment(short[] samples, int length, long startedAtMs, String sid) {
         // 段间隔追踪（VAD 关段阈值 2.5s 已足够长，这里只做日志）
         long gap = lastSegmentEndAtMs > 0 ? startedAtMs - lastSegmentEndAtMs : -1;
         if (gap > 0 && gap < MERGE_GAP_MS) {
@@ -312,21 +400,33 @@ public final class RecorderService extends Service implements Vad.Sink {
         // 声纹判定：这段话是主人说的还是别人说的（决定能否成为待办）
         lastVoiceAtMs = System.currentTimeMillis();
         String speaker = SpeakerId.judge(this, samples, length);
-        store.appendSegment(sessionId, wav, startedAtMs, length * 1000L / Vad.SAMPLE_RATE, speaker);
+        if (sid == null) {
+            // 服务已停（通话、手动停止）才刷出的尾巴段：只留文件，不入库
+            Log.i(TAG, "段 " + wav.getName() + " 没有所属会话，已跳过入库");
+            return;
+        }
+        store.appendSegment(sid, wav, startedAtMs, length * 1000L / Vad.SAMPLE_RATE, speaker);
         setStatus("已记录 " + (length / Vad.SAMPLE_RATE) + " 秒");
-        // 常驻模式攒批：2 分钟语音或「已静默 10 秒且有积压」即整理一批
+        // 常驻模式攒批：2 分钟语音或「已静默 30 秒且有积压」即整理一批
+        // （静默阈值原为 10 秒：每说一句就跑两次大模型，是耗电发热的主因）
         if (!syncing && (store.pendingAudioMs() >= BATCH_TRIGGER_SHORT_MS
-                || (store.pendingCount() > 0 && System.currentTimeMillis() - lastVoiceAtMs >= 10_000L))) {
-            startForeground(NOTIFICATION_ID, buildNotification("正在整理录音…"));
+                || (store.pendingCount() > 0 && System.currentTimeMillis() - lastVoiceAtMs >= IDLE_BATCH_MS))) {
+            fg("正在整理录音…");
             runBatchAsync();
         }
     }
 
     /** P2：夜间回顾 + 记忆整合（前台保活下跑模型，完成后若无录音则停服） */
     private void runDigestAsync() {
+        if (syncing) {
+            // 正在整理录音：回顾排到下一轮即可，今天没生成明天 21:30 还会再试
+            stopServiceIfIdle();
+            return;
+        }
+        syncing = true;
         Thread thread = new Thread(() -> {
             try {
-                startForeground(NOTIFICATION_ID, buildNotification("正在生成今日回顾…"));
+                fg("正在生成今日回顾…");
                 engine.ensureReady(this, this::setStatus);
                 Consolidator.runToday(this, engine, this::setStatus);
                 setStatus("今日回顾已生成");
@@ -334,10 +434,9 @@ public final class RecorderService extends Service implements Vad.Sink {
                 Log.w(TAG, "digest failed", error);
                 setStatus("回顾稍后会自动重试");
             } finally {
-                if (!recording) {
-                    stopForeground(false);
-                    stopSelf();
-                }
+                syncing = false;
+                engine.scheduleRelease(this);
+                stopServiceIfIdle();
             }
         }, "echo-digest");
         thread.start();
@@ -356,10 +455,12 @@ public final class RecorderService extends Service implements Vad.Sink {
                 setStatus("部分录音稍后会自动重试");
             } finally {
                 syncing = false;
-                // 整理完成后：不在录音 → 服务使命结束；在录音 → 留着继续记录
+                engine.scheduleRelease(this);
+                // 整理完成后：不在录音 → 服务使命结束；在录音 → 通知换回「正在记录」
                 if (!recording) {
-                    stopForeground(false);
-                    stopSelf();
+                    stopServiceIfIdle();
+                } else {
+                    fg("正在记录");
                 }
             }
         }, "echo-batch");
@@ -445,18 +546,8 @@ public final class RecorderService extends Service implements Vad.Sink {
         alive = false;
         running = false;
         recording = false;
-        vad.reset();
+        // AudioRecord 由采集线程在自己的 finally 里释放；主线程只发停止信号，不 join、不重复释放
         if (sileroVad != null) { sileroVad.release(); sileroVad = null; }
-        // 等采集线程退出（最多 1s），防止泄漏
-        try {
-            if (captureThread != null) captureThread.join(1000);
-        } catch (InterruptedException ignored) { }
-        captureThread = null;
-        try {
-            if (audioRecord != null) { audioRecord.stop(); audioRecord.release(); }
-        } catch (Throwable ignored) { }
-        audioRecord = null;
-        // engine 是进程级单例，服务销毁不关闭
         super.onDestroy();
     }
 }
