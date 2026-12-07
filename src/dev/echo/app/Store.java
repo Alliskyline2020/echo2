@@ -78,6 +78,9 @@ public final class Store {
         if (settings == null) settings = new Model.Settings();
         digests = readMap("digests.json",
                 new TypeToken<java.util.Map<String, String>>() { }.getType());
+        if (migrateActivities()) {
+            write("settings.json", settings);
+        }
         // 启动恢复：上次进程若在转写中途被杀，段会永远卡在 transcribing。
         // 进程首个 Store 创建时把这类段放回待整理队列。
         boolean recovered = false;
@@ -377,6 +380,108 @@ public final class Store {
     public synchronized void addActivity(Model.ActivityBlock block) {
         activities.add(block);
         write("activities.json", activities);
+    }
+
+    /**
+     * 写入活动块，合并「同一场录音里时间几乎相同」的碎片：
+     * 旧版本会把一批里的每个话题都顶着会话起点，看起来就是三条一样时间的卡片。
+     * 这里按 (sessionId, 起点相差 <90s, 同一标题) 合并成一条，避免历史脏数据继续糊在首页。
+     */
+    public synchronized void upsertActivity(Model.ActivityBlock block) {
+        for (Model.ActivityBlock existing : activities) {
+            boolean sameSession = existing.sessionId != null && existing.sessionId.equals(block.sessionId);
+            boolean nearStart = Math.abs(existing.startTime - block.startTime) < 90_000L;
+            boolean sameTitle = existing.title != null && existing.title.equals(block.title);
+            if (sameSession && nearStart && sameTitle) {
+                if (block.summary != null && !block.summary.isEmpty()
+                        && (existing.summary == null || !existing.summary.contains(block.summary))) {
+                    existing.summary = (existing.summary == null || existing.summary.isEmpty())
+                            ? block.summary : existing.summary + "；" + block.summary;
+                }
+                existing.endTime = Math.max(existing.endTime, block.endTime);
+                existing.todoCount += block.todoCount;
+                existing.memoryCount += block.memoryCount;
+                write("activities.json", activities);
+                return;
+            }
+        }
+        activities.add(block);
+        write("activities.json", activities);
+    }
+
+    /**
+     * 老数据的显示修复：旧版本的活动块时间来自「整场会话的起点」、记忆计数写的是总数。
+     * 能从转写里认出 [HH:mm] 的，按那句话的真实时间重新锚定；记忆计数清零（旧值没有意义）。
+     * 只在 activitySchema < 1 时跑一次。
+     */
+    private boolean migrateActivities() {
+        if (settings.activitySchema >= 1) return false;
+        java.text.SimpleDateFormat dayFmt =
+                new java.text.SimpleDateFormat("yyyy-MM-dd", java.util.Locale.CHINA);
+        java.util.regex.Pattern timePattern = java.util.regex.Pattern.compile("\\[(\\d{1,2}):(\\d{2})\\]");
+        boolean changed = false;
+        for (Model.ActivityBlock block : activities) {
+            if (block.memoryCount != 0) {
+                block.memoryCount = 0;   // 旧值是记忆总数，不是这块新增的数量
+                changed = true;
+            }
+            if (block.transcript == null || block.transcript.isEmpty()) continue;
+            java.util.regex.Matcher matcher = timePattern.matcher(block.transcript);
+            long firstMinute = -1;
+            long lastMinute = -1;
+            while (matcher.find()) {
+                int hour = Integer.parseInt(matcher.group(1));
+                int minute = Integer.parseInt(matcher.group(2));
+                if (hour > 23 || minute > 59) continue;
+                long value = hour * 60L + minute;
+                if (firstMinute < 0) firstMinute = value;
+                if (value < lastMinute) value += 24 * 60L;
+                lastMinute = value;
+            }
+            if (firstMinute < 0) continue;
+            try {
+                long dayStart = dayFmt.parse(block.dateKey).getTime();
+                // dayFmt 用的是本地时区，parse 出来的就是当天 00:00
+                long newStart = dayStart + firstMinute * 60_000L;
+                long newEnd = dayStart + Math.max(lastMinute, firstMinute + 1) * 60_000L;
+                if (Math.abs(newStart - block.startTime) > 60_000L) {
+                    block.startTime = newStart;
+                    block.endTime = newEnd;
+                    changed = true;
+                }
+            } catch (Throwable ignored) {
+            }
+        }
+        // 同一场录音里起点完全相同、标题也相同的重复卡片合并
+        java.util.Map<String, Model.ActivityBlock> seen = new java.util.LinkedHashMap<>();
+        java.util.List<Model.ActivityBlock> merged = new java.util.ArrayList<>();
+        for (Model.ActivityBlock block : activities) {
+            String key = block.sessionId + "|" + block.startTime + "|" + block.title;
+            Model.ActivityBlock first = seen.get(key);
+            if (first == null) {
+                seen.put(key, block);
+                merged.add(block);
+            } else {
+                if (block.summary != null && !block.summary.isEmpty()
+                        && (first.summary == null || !first.summary.contains(block.summary))) {
+                    first.summary = (first.summary == null || first.summary.isEmpty())
+                            ? block.summary : first.summary + "；" + block.summary;
+                }
+                first.todoCount += block.todoCount;
+                first.endTime = Math.max(first.endTime, block.endTime);
+                changed = true;
+            }
+        }
+        if (!merged.isEmpty() && merged.size() != activities.size()) {
+            activities.clear();
+            activities.addAll(merged);
+        }
+        settings.activitySchema = 1;
+        if (changed) {
+            write("activities.json", activities);
+            Log.i(TAG, "活动时间轴已迁移：" + activities.size() + " 个活动");
+        }
+        return changed;
     }
 
     public synchronized List<Model.Person> people() {

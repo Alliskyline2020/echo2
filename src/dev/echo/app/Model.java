@@ -162,5 +162,7 @@ public final class Model {
         public boolean pausedManual = false;
         /** 首次引导（声纹录入）是否已完成 */
         public boolean onboarded = false;
+        /** 活动数据版本：<1 表示时间锚点/记忆计数还是旧语义，启动时迁移一次 */
+        public int activitySchema = 0;
     }
 }

@@ -76,6 +76,9 @@ public final class Pipeline {
         for (Model.Session session : sessions) {
             if (sessionId != null && !session.id.equals(sessionId)) continue;
             StringBuilder merged = null;
+            // 这一批实际处理的段的时间窗（不是整个会话的窗口，否则每一批的活动都会顶着会话起点）
+            long batchStart = Long.MAX_VALUE;
+            long batchEnd = 0;
             for (Model.Segment segment : session.segments) {
                 if (!Store.isPending(segment)) continue;
                 if (progress != null) progress.onState("正在转写 " + (segment.durationMs / 1000) + " 秒的录音…");
@@ -127,6 +130,8 @@ public final class Pipeline {
                                 .append('[').append(TimeCnClock.format(segment.startedAt))
                                 .append(']').append('[').append(who).append("] ")
                                 .append(text.trim());
+                        batchStart = Math.min(batchStart, segment.startedAt);
+                        batchEnd = Math.max(batchEnd, segment.startedAt + segment.durationMs);
                     }
                 } catch (Throwable error) {
                     Log.w(TAG, "transcribe failed", error);
@@ -160,73 +165,57 @@ public final class Pipeline {
                     }
 
                     int totalTodos = 0;
+                    if (batchStart == Long.MAX_VALUE) {
+                        batchStart = session.startedAt;
+                        batchEnd = session.endedAt > session.startedAt ? session.endedAt : session.startedAt + 60_000L;
+                    }
 
                     if (briefing.length() <= 1800) {
                         // 短文本：直接一次抽取
                         String raw = engine.extract(context, briefing, progress);
                         raw = cleanMarkdown(raw);
+                        int memoryBefore = store.memories().size();
                         try {
                             totalTodos = applyExtraction(context, store, session.id, raw);
                         } catch (Throwable extractError) {
                             Log.w(TAG, "抽取失败但活动照常生成: " + extractError.getMessage());
                         }
-                        // 活动摘要用全文生成
+                        int newMemories = Math.max(0, store.memories().size() - memoryBefore);
+                        // 活动摘要用全文生成；时间锚点用这一批自己的窗口
                         try {
-                            long segStart = Long.MAX_VALUE;
-                            long segEnd = 0;
-                            for (Model.Segment seg : session.segments) {
-                                if (seg.state != null && seg.state.equals("done")) {
-                                    segStart = Math.min(segStart, seg.startedAt);
-                                    segEnd = Math.max(segEnd, seg.startedAt + seg.durationMs);
-                                }
-                            }
-                            generateActivitySummary(context, store, session.id, briefing, totalTodos, segStart, segEnd);
+                            generateActivitySummary(context, store, session.id, briefing, totalTodos, newMemories,
+                                    batchStart, batchEnd);
                         } catch (Throwable summaryError) {
                             Log.w(TAG, "活动摘要失败: " + summaryError.getMessage());
                         }
                     } else {
-                        // 长文本：分块抽取
+                        // 长文本：分块抽取。每块就是一段时间里的一件事 —— 各自带自己的时间窗口，
+                        // 各自生成一张活动卡，不再把所有块合并成一个顶着会话起点的卡片。
                         List<String> chunks = splitWithOverlap(briefing, 1800, 200);
                         Log.i(TAG, "长文本 " + briefing.length() + " 字 → " + chunks.size() + " 块抽取");
 
-                        StringBuilder allSummaries = new StringBuilder();
                         for (int ci = 0; ci < chunks.size(); ci++) {
                             String chunk = chunks.get(ci);
                             if (progress != null) progress.onState("正在提取 " + (ci + 1) + "/" + chunks.size() + " 块…");
+                            long[] window = windowOfChunk(chunk, session.startedAt, batchStart, batchEnd);
                             try {
                                 String raw = engine.extract(context, chunk, progress);
                                 raw = cleanMarkdown(raw);
+                                int memoryBefore = store.memories().size();
                                 int count = applyExtraction(context, store, session.id, raw);
                                 totalTodos += count;
-                                // 收集每块的 summary 用于活动摘要
+                                int newMemories = Math.max(0, store.memories().size() - memoryBefore);
                                 String blockSummary = extractSummaryField(raw);
                                 if (!blockSummary.isEmpty()) {
-                                    if (allSummaries.length() > 0) allSummaries.append("；");
-                                    allSummaries.append(blockSummary);
+                                    generateActivitySummary(context, store, session.id, chunk, count, newMemories,
+                                            window[0], window[1]);
                                 }
                             } catch (Throwable chunkError) {
                                 Log.w(TAG, "块 " + ci + " 抽取失败，继续下一块: " + chunkError.getMessage());
                             }
                             if (ci < chunks.size() - 1) Thread.sleep(300); // 给 SoC 一点喘息，避免连跑过热降频
                         }
-
-                        // 活动摘要用所有块的 summary 合并生成
-                        try {
-                            long segStart = Long.MAX_VALUE;
-                            long segEnd = 0;
-                            for (Model.Segment seg : session.segments) {
-                                if (seg.state != null && seg.state.equals("done")) {
-                                    segStart = Math.min(segStart, seg.startedAt);
-                                    segEnd = Math.max(segEnd, seg.startedAt + seg.durationMs);
-                                }
-                            }
-                            String summaryInput = allSummaries.length() > 0
-                                    ? "多个话题的概要：" + allSummaries
-                                    : briefing.substring(Math.max(0, briefing.length() - 800));
-                            generateActivitySummary(context, store, session.id, summaryInput, totalTodos, segStart, segEnd);
-                        } catch (Throwable summaryError) {
-                            Log.w(TAG, "活动摘要失败: " + summaryError.getMessage());
-                        }                    }
+                    }
                 } catch (Throwable error) {
                     Log.w(TAG, "extract failed", error);
                 }
@@ -479,9 +468,13 @@ public final class Pipeline {
         return merged.toString();
     }
 
-    /** 生成活动摘要：用户唯一看到的展示单位（录音/转写完全不可见） */
+    /**
+     * 生成活动摘要：用户唯一看到的展示单位（录音/转写完全不可见）。
+     * start/end 必须是这段内容自己的时间窗，不能拿整个会话的起点，
+     * 否则同一场录音切出来的每个活动都会顶着同一个「17:49」。
+     */
     private static void generateActivitySummary(Context context, Store store,
-            String sessionId, String transcript, int todoCount,
+            String sessionId, String transcript, int todoCount, int memoryCount,
             long segmentStartAt, long segmentEndAt) {
         try {
             GemmaEngine engine = GemmaEngine.get();
@@ -515,42 +508,82 @@ public final class Pipeline {
             }
             if (session == null) return;
 
+            long startAt = segmentStartAt;
+            long endAt = Math.max(segmentEndAt, startAt + 1_000L);
+
             Model.ActivityBlock block = new Model.ActivityBlock();
             block.id = java.util.UUID.randomUUID().toString();
-            block.startTime = segmentStartAt;
-            block.endTime = segmentEndAt;
+            block.startTime = startAt;
+            block.endTime = endAt;
             block.title = title;
             block.summary = description;
             block.transcript = transcript != null && transcript.length() > 500
                     ? transcript.substring(0, 500) + "…" : transcript;
             block.todoCount = todoCount;
-            block.memoryCount = store.memories().size();
+            // 这块里新增了几条记忆（以前这里写的是记忆总数，卡片上会显示成几十条）
+            block.memoryCount = memoryCount;
             block.sessionId = sessionId;
             block.createdAt = System.currentTimeMillis();
-            
+
             // 日历日期（跨天的段拆到各自的日期）
             java.text.SimpleDateFormat dayFmt = new java.text.SimpleDateFormat("yyyy-MM-dd", java.util.Locale.CHINA);
             block.dateKey = dayFmt.format(new java.util.Date(block.startTime));
-            
-            // 跨天处理：如果 startTime 和 endTime 不在同一天，拆分
-            String startDay = dayFmt.format(new java.util.Date(block.startTime));
+
+            // 跨天处理：如果 startTime 和 endTime 不在同一天，截断到当天 23:59:59
+            String startDay = block.dateKey;
             String endDay = dayFmt.format(new java.util.Date(block.endTime));
             if (!startDay.equals(endDay)) {
-                // 跨天：截断 endTime 到当天 23:59:59，剩余部分创建新的活动块
                 java.util.Calendar endCal = java.util.Calendar.getInstance();
                 endCal.setTime(new java.util.Date(block.startTime));
                 endCal.set(java.util.Calendar.HOUR_OF_DAY, 23);
                 endCal.set(java.util.Calendar.MINUTE, 59);
                 endCal.set(java.util.Calendar.SECOND, 59);
                 block.endTime = endCal.getTimeInMillis();
-                block.dateKey = startDay;
             }
-            
-            store.addActivity(block);
-            Log.i(TAG, "活动摘要：" + block.summary);
+
+            store.upsertActivity(block);
+            Log.i(TAG, "活动摘要：" + block.title + "｜" + block.summary
+                    + " [" + TimeCnClock.format(block.startTime) + "-" + TimeCnClock.format(block.endTime) + "]");
         } catch (Throwable error) {
             Log.w(TAG, "activity summary failed", error);
         }
+    }
+
+    /**
+     * 从块文本里的 [HH:mm] 行首时间解析出这一块的真实起止。
+     * 转写每行是「[17:51][主人] 内容」，第一行的时间就是这件事的发生时刻。
+     * 解析不到（比如只喂了摘要而非原文）就用这一批的窗口兜底。
+     */
+    static long[] windowOfChunk(String chunk, long dayAnchorMs, long fallbackStart, long fallbackEnd) {
+        java.util.regex.Matcher matcher = java.util.regex.Pattern
+                .compile("\\[(\\d{1,2}):(\\d{2})\\]").matcher(chunk == null ? "" : chunk);
+        long firstMinute = -1;
+        long lastMinute = -1;
+        while (matcher.find()) {
+            int hour = Integer.parseInt(matcher.group(1));
+            int minute = Integer.parseInt(matcher.group(2));
+            if (hour > 23 || minute > 59) continue;
+            long value = hour * 60L + minute;
+            if (firstMinute < 0) firstMinute = value;
+            // 跨零点：后面的时间比前面小，按次日算
+            if (value < lastMinute) value += 24 * 60L;
+            lastMinute = value;
+        }
+        if (firstMinute < 0) {
+            return new long[]{fallbackStart, fallbackEnd};
+        }
+        java.util.Calendar day = java.util.Calendar.getInstance();
+        day.setTimeInMillis(dayAnchorMs);
+        day.set(java.util.Calendar.HOUR_OF_DAY, 0);
+        day.set(java.util.Calendar.MINUTE, 0);
+        day.set(java.util.Calendar.SECOND, 0);
+        day.set(java.util.Calendar.MILLISECOND, 0);
+        long dayStart = day.getTimeInMillis();
+        long start = dayStart + firstMinute * 60_000L;
+        long end = dayStart + lastMinute * 60_000L;
+        // 一行只有分钟精度：给这段内容至少 1 分钟，别显示成 0 秒的区间
+        if (end <= start) end = start + 60_000L;
+        return new long[]{start, end};
     }
 
     /** 清洗 markdown 代码块标记 */
