@@ -49,8 +49,8 @@ public final class TimeCn {
         int dayShift = -1;
         if (text.contains("今天") || text.contains("今日")) dayShift = 0;
         else if (text.contains("明天") || text.contains("次日")) dayShift = 1;
+        else if (text.contains("大后天")) dayShift = 3; // 必须排在「后天」前面判断
         else if (text.contains("后天")) dayShift = 2;
-        else if (text.contains("大后天")) dayShift = 3;
 
         boolean hasDay = dayShift >= 0;
         if (!hasDay) {
