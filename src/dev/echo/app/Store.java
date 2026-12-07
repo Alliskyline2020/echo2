@@ -127,7 +127,11 @@ public final class Store {
             List<T> value = gson.fromJson(reader, type);
             return value != null ? value : new ArrayList<>();
         } catch (Exception error) {
-            Log.w(TAG, "read " + name + " failed", error);
+            // 解析失败绝不返回空表：下一次写入会用空数据把原文件覆盖掉，等于静默丢光全部记录。
+            // 先把坏文件改名留底，再当空表启动。
+            Log.e(TAG, "read " + name + " failed", error);
+            File backup = new File(dir, name + ".corrupt");
+            if (file.isFile() && !backup.exists()) file.renameTo(backup);
             return new ArrayList<>();
         }
     }
@@ -244,6 +248,8 @@ public final class Store {
         String status = segment.state;
         if ("pending".equals(status)) return true;
         if ("failed".equals(status)) {
+            // 重试上限：坏掉的段（文件损坏、模型不认）试 5 次就放弃，不再每 30 分钟空转
+            if (segment.attempts >= MAX_ATTEMPTS) return false;
             long backoff = Math.min(30 * 60_000L, RETRY_BASE_MS << Math.min(segment.attempts, 5));
             return System.currentTimeMillis() - segment.lastFailedAt >= backoff;
         }
@@ -251,6 +257,52 @@ public final class Store {
     }
 
     private static final long RETRY_BASE_MS = 5 * 60_000L;
+    private static final int MAX_ATTEMPTS = 5;
+
+    /** 录音文件已经不在的未完成段标成 missing，不再进整理队列 */
+    public synchronized int dropDeadSegments() {
+        int dropped = 0;
+        for (Model.Session session : sessions) {
+            for (Model.Segment segment : session.segments) {
+                if (!isPending(segment)) continue;
+                if (!new File(segment.path).isFile()) {
+                    segment.state = "missing";
+                    segment.error = "录音文件已清理";
+                    dropped++;
+                }
+            }
+        }
+        if (dropped > 0) write("sessions.json", sessions);
+        return dropped;
+    }
+
+    /** 清掉 cutoffMs 之前的全部段（连同转写文本和录音文件），返回清理数 */
+    public synchronized int pruneSegments(long cutoffMs) {
+        int pruned = 0;
+        boolean changed = false;
+        for (Model.Session session : sessions) {
+            java.util.Iterator<Model.Segment> it = session.segments.iterator();
+            while (it.hasNext()) {
+                Model.Segment segment = it.next();
+                if (segment.startedAt >= cutoffMs) continue;
+                it.remove();
+                changed = true;
+                pruned++;
+                if (segment.path != null && !segment.path.isEmpty()) {
+                    try { new File(segment.path).delete(); } catch (Throwable ignored) { }
+                }
+            }
+        }
+        java.util.Iterator<Model.Session> sessionIt = sessions.iterator();
+        while (sessionIt.hasNext()) {
+            Model.Session session = sessionIt.next();
+            if (session.segments.isEmpty() && session.endedAt > 0 && session.endedAt < cutoffMs) {
+                sessionIt.remove();
+            }
+        }
+        if (changed) write("sessions.json", sessions);
+        return pruned;
+    }
 
     public synchronized long todayRecordedMs() {
         long start = startOfToday();
@@ -367,9 +419,24 @@ public synchronized void addMemory(Model.MemoryItem item) {
         sessions.clear();
         todos.clear();
         memories.clear();
+        activities.clear();
+        people.clear();
         write("sessions.json", sessions);
         write("todos.json", todos);
         write("memories.json", memories);
+        write("activities.json", activities);
+        write("people.json", people);
+        // 「清空全部数据」必须连录音、每日回顾、声纹一起清，否则只是界面上看不到了
+        digests.clear();
+        write("digests.json", digests);
+        File segments = new File(dir.getParentFile(), "segments");
+        File[] files = segments.isDirectory() ? segments.listFiles() : null;
+        if (files != null) {
+            for (File f : files) {
+                try { f.delete(); } catch (Throwable ignored) { }
+            }
+        }
+        try { new File(dir.getParentFile(), "RecorderDb.copy").delete(); } catch (Throwable ignored) { }
     }
     /** 30 天前的活动只保留标题和计数，删除描述和转写（长期管理） */
     private void archiveOldActivities() {
