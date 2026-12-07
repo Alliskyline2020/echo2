@@ -228,6 +228,11 @@ public final class RecorderService extends Service implements Vad.Sink {
     private static final long MERGE_GAP_MS = 3000; // 间隔 <3s 的段合并
     /** 有积压时，静默多久整理一批 */
     private static final long IDLE_BATCH_MS = 30_000L;
+    /** 低于这个电平（dBFS）的段当作「麦克风没收到人声」，正常说话约 -35 ~ -10 */
+    private static final float SILENT_DBFS = -45f;
+    private static final int SILENT_ALERT_STREAK = 3;
+    /** 连续静音段计数（只在采集线程/段线程里读写） */
+    private volatile int silentSegments = 0;
 
     private static boolean batchRmsExceeds(short[] buf, int len, double threshold) {
         if (len <= 0) return false;
@@ -397,9 +402,26 @@ public final class RecorderService extends Service implements Vad.Sink {
             Log.w(TAG, "write wav failed", error);
             return;
         }
-        // 声纹判定：这段话是主人说的还是别人说的（决定能否成为待办）
+        // 静音体检：系统语音助手占用麦克风、麦克风被遮挡时，输入会一直停在底噪（约 -55 dBFS），
+        // 转写只能得到「。」、声纹相似度也只有零点几。持续出现就在这里报出来，别等到看结果才猜。
+        float levelDb = Vad.rmsDb(samples);
+        boolean nearSilent = levelDb < SILENT_DBFS;
+        if (nearSilent) {
+            silentSegments++;
+            Log.w(TAG, "段 " + wav.getName() + String.format(java.util.Locale.US, " 近乎静音 rms=%.1fdBFS", levelDb)
+                    + " 时长=" + (length / Vad.SAMPLE_RATE) + "s 连续静音段=" + silentSegments);
+            if (silentSegments == SILENT_ALERT_STREAK) {
+                Log.e(TAG, "连续 " + SILENT_ALERT_STREAK + " 段近乎静音：麦克风可能被语音助手/其他应用占用或被遮挡");
+                setStatus("麦克风没有收到声音，检查是否被占用");
+            }
+        } else {
+            if (silentSegments >= SILENT_ALERT_STREAK) Log.i(TAG, "麦克风输入已恢复");
+            silentSegments = 0;
+        }
+        // 声纹判定：这段话是主人说的还是别人说的（决定能否成为待办）。
+        // 静音段没什么可判的，直接 unknown，省一次 CAM++ 推理。
         lastVoiceAtMs = System.currentTimeMillis();
-        String speaker = SpeakerId.judge(this, samples, length);
+        String speaker = nearSilent ? "unknown" : SpeakerId.judge(this, samples, length);
         if (sid == null) {
             // 服务已停（通话、手动停止）才刷出的尾巴段：只留文件，不入库
             Log.i(TAG, "段 " + wav.getName() + " 没有所属会话，已跳过入库");
