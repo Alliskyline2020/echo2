@@ -41,7 +41,7 @@ public final class Vad {
         void onSegment(short[] samples, int length, long startedAtMs);
     }
 
-    public void reset() {
+    public synchronized void reset() {
         prerollFill = 0;
         segmentLength = 0;
         speechFrames = 0;
@@ -50,7 +50,7 @@ public final class Vad {
         noiseFloorDb = MIN_SPEECH_DB; // 极静模式期间底噪可能过期，重置防止误判
     }
 
-    public void push(short[] samples, long frameAtMs, Sink sink) {
+    public synchronized void push(short[] samples, long frameAtMs, Sink sink) {
         float db = rmsDb(samples);
         float zcr = zeroCrossingRate(samples);
         boolean speech = db > Math.max(MIN_SPEECH_DB, noiseFloorDb + FLOOR_MARGIN_DB)
@@ -92,11 +92,11 @@ public final class Vad {
     }
 
     /** 当前是否在语音段内（给 RecorderService 做节能档位判断） */
-    public boolean isSpeechActive() {
+    public synchronized boolean isSpeechActive() {
         return inSpeech;
     }
 
-    public void finish(Sink sink, long nowMs) {
+    public synchronized void finish(Sink sink, long nowMs) {
         if (inSpeech && speechFrames >= MIN_SPEECH_FRAMES) flush(sink, nowMs);
         else reset();
     }
