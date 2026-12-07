@@ -140,13 +140,12 @@ public final class Pipeline {
 
             // 一批结束，按会话做一次抽取
             if (merged != null && merged.length() > 0) {
-                if (progress != null) progress.onState("正在提取待办和记忆…");
                 try {
                     // 分块抽取：Gemma E2B 上下文 2048 token，每块 1800 字符（约 1400 token）留余量。
                     // 块间 200 字符重叠防止跨块句子被切断。
                     // 每块独立抽取 → 每块的待办/记忆都保留，不再丢弃早期内容。
                     String briefing = merged.toString();
-                    
+
                     // 注入 pinned 记忆作为抽取上下文（让 Gemma 知道用户已知信息，避免冲突）
                     StringBuilder pinnedContext = new StringBuilder();
                     for (Model.MemoryItem mem : store.memories()) {
@@ -159,9 +158,9 @@ public final class Pipeline {
                         briefing = "以下是已知的用户信息（提取待办时参考，避免冲突）：\n"
                                 + pinnedContext + "\n\n" + briefing;
                     }
-                    
+
                     int totalTodos = 0;
-                    
+
                     if (briefing.length() <= 1800) {
                         // 短文本：直接一次抽取
                         String raw = engine.extract(context, briefing, progress);
@@ -189,7 +188,7 @@ public final class Pipeline {
                         // 长文本：分块抽取
                         List<String> chunks = splitWithOverlap(briefing, 1800, 200);
                         Log.i(TAG, "长文本 " + briefing.length() + " 字 → " + chunks.size() + " 块抽取");
-                        
+
                         StringBuilder allSummaries = new StringBuilder();
                         for (int ci = 0; ci < chunks.size(); ci++) {
                             String chunk = chunks.get(ci);
@@ -208,8 +207,9 @@ public final class Pipeline {
                             } catch (Throwable chunkError) {
                                 Log.w(TAG, "块 " + ci + " 抽取失败，继续下一块: " + chunkError.getMessage());
                             }
+                            if (ci < chunks.size() - 1) Thread.sleep(300); // 给 SoC 一点喘息，避免连跑过热降频
                         }
-                        
+
                         // 活动摘要用所有块的 summary 合并生成
                         try {
                             long segStart = Long.MAX_VALUE;
@@ -226,8 +226,7 @@ public final class Pipeline {
                             generateActivitySummary(context, store, session.id, summaryInput, totalTodos, segStart, segEnd);
                         } catch (Throwable summaryError) {
                             Log.w(TAG, "活动摘要失败: " + summaryError.getMessage());
-                        }
-                    }
+                        }                    }
                 } catch (Throwable error) {
                     Log.w(TAG, "extract failed", error);
                 }
