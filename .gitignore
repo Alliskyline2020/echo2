@@ -4,3 +4,5 @@ build/
 shots*/
 res_ic_*.png
 .DS_Store
+deps/
+debug.keystore

@@ -10,12 +10,16 @@
     <uses-permission android:name="android.permission.READ_PHONE_STATE" />
     <uses-permission android:name="android.permission.SCHEDULE_EXACT_ALARM" />
     <uses-permission android:name="android.permission.FOREGROUND_SERVICE_MICROPHONE" />
+    <!-- 不录音、只跑模型（夜间回顾/通话吸收）时用的前台类型 -->
+    <uses-permission android:name="android.permission.FOREGROUND_SERVICE_DATA_SYNC" />
     <uses-permission android:name="android.permission.POST_NOTIFICATIONS" />
 
+    <!-- 转写文本、声纹、待办都是隐私，不进云备份 / adb backup -->
     <application
         android:icon="@mipmap/ic_launcher"
         android:roundIcon="@mipmap/ic_launcher_round"
         android:label="回声"
+        android:allowBackup="false"
         android:theme="@android:style/Theme.Material.NoActionBar">
 
         <receiver
@@ -53,9 +57,10 @@
             </intent-filter>
         </activity>
 
+        <!-- 只由本应用（界面/磁贴/闹钟接收器）显式启动；导出会让任意应用关录音或伪造转写 -->
         <service
             android:name=".RecorderService"
-            android:exported="true"
-            android:foregroundServiceType="microphone" />
+            android:exported="false"
+            android:foregroundServiceType="microphone|dataSync" />
     </application>
 </manifest>
