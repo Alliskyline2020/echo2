@@ -13,6 +13,7 @@ import android.telephony.TelephonyManager;
 import android.util.Log;
 
 import java.io.File;
+import java.util.Collections;
 import java.util.HashSet;
 import java.util.Set;
 
@@ -20,17 +21,25 @@ import java.util.Set;
  * 通话链路复用：通话中让出麦克风（StepOS 自己录，零冲突）；
  * 挂断后用 root 读取 StepOS 通话记录库（RecorderDb）里【它已生成的转写文本】，
  * 直接进我们的抽取管线 → 待办/提醒。本 app 全程不碰通话期间的麦克风。
+ *
+ * 重活（su 拷库 + 大模型推理）一律交给 RecorderService 的工作线程：
+ * 在主线程跑会 ANR，且没有前台通知时 StepOS 几秒内就把进程冻住。
  */
 public final class CallLink {
 
     private static final String TAG = "echo-call";
     private static final String DB_SRC = "/data/data/com.android.soundrecorder/databases/RecorderDb";
+    private static final String PREFS = "echo_call";
+    private static final String KEY_INGESTED = "ingested";
+    /** 已吸收的通话行 id：落盘保存，进程被杀后同一通电话不会重复入库 */
     private static final Set<String> ingestedIds = new HashSet<>();
 
     private static volatile long callStartedAt;
     private static volatile boolean inCall = false;
     private static volatile boolean autoPausedByCall = false;
-    private static volatile boolean registered = false;
+    private static boolean registered = false;
+    /** 当前服务实例的回调：服务每次重建都覆盖，避免回调里操作已销毁的旧实例 */
+    private static volatile Callbacks current;
 
     private CallLink() {
     }
@@ -44,6 +53,7 @@ public final class CallLink {
     }
 
     public static synchronized void register(Context context, Callbacks callbacks) {
+        current = callbacks;
         if (registered) return;
         TelephonyManager tm = context.getSystemService(TelephonyManager.class);
         if (tm == null) return;
@@ -53,7 +63,7 @@ public final class CallLink {
                         implements TelephonyCallback.CallStateListener {
                     @Override
                     public void onCallStateChanged(int state) {
-                        handle(context, callbacks, state);
+                        handle(context, state);
                     }
                 }
                 tm.registerTelephonyCallback(context.getMainExecutor(), new CallStateCallback());
@@ -61,47 +71,78 @@ public final class CallLink {
                 tm.listen(new PhoneStateListener() {
                     @Override
                     public void onCallStateChanged(int state, String phoneNumber) {
-                        handle(context, callbacks, state);
+                        handle(context, state);
                     }
                 }, PhoneStateListener.LISTEN_CALL_STATE);
             }
             registered = true;
+            ingestedIds.addAll(context.getSharedPreferences(PREFS, Context.MODE_PRIVATE)
+                    .getStringSet(KEY_INGESTED, Collections.emptySet()));
             Log.i(TAG, "通话监听已注册");
         } catch (Throwable error) {
             Log.w(TAG, "通话监听注册失败: " + error);
         }
     }
 
-    private static void handle(Context context, Callbacks callbacks, int state) {
+    private static void handle(Context context, int state) {
+        Callbacks callbacks = current;
         if (state == TelephonyManager.CALL_STATE_OFFHOOK && !inCall) {
             inCall = true;
             callStartedAt = System.currentTimeMillis();
             Log.i(TAG, "通话开始，让出麦克风");
             autoPausedByCall = RecorderService.recording;
-            callbacks.onCallStart();
+            if (callbacks != null) callbacks.onCallStart();
         } else if (state == TelephonyManager.CALL_STATE_IDLE && inCall) {
             inCall = false;
             final long started = callStartedAt;
             final Context appContext = context.getApplicationContext();
             Log.i(TAG, "通话结束，恢复采集并安排吸收通话转写");
-            callbacks.onCallEnd();
+            if (callbacks != null) callbacks.onCallEnd();
             if (autoPausedByCall) {
                 autoPausedByCall = false;
-                Intent intent = new Intent(appContext, RecorderService.class);
-                intent.setAction("start");
-                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
-                    appContext.startForegroundService(intent);
-                } else {
-                    appContext.startService(intent);
-                }
+                startService(appContext, "start", 0L, null);
             }
-            Handler handler = new Handler(Looper.getMainLooper());
-            handler.postDelayed(() -> ingest(appContext, started, callbacks), 25_000L);
-            handler.postDelayed(() -> ingest(appContext, started, callbacks), 90_000L);
+            // 系统录音器生成转写需要一点时间，所以 25 秒、90 秒各试一次（已吸收的行有去重）
+            new Handler(Looper.getMainLooper()).postDelayed(
+                    () -> startService(appContext, "callIngest", started, null), 25_000L);
+            new Handler(Looper.getMainLooper()).postDelayed(
+                    () -> startService(appContext, "callIngest", started, null), 90_000L);
         }
     }
 
-    /** 读取 RecorderDb 里这段时间的通话行，吸收它的转写文本 → 抽取 */
+    private static void startService(Context context, String action, long since, String text) {
+        Intent intent = new Intent(context, RecorderService.class);
+        intent.setAction(action);
+        intent.putExtra("since", since);
+        if (text != null) intent.putExtra("text", text);
+        try {
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+                context.startForegroundService(intent);
+            } else {
+                context.startService(intent);
+            }
+        } catch (Throwable error) {
+            Log.w(TAG, "启动服务失败 " + action + ": " + error);
+        }
+    }
+
+    /** 调试注入一段通话转写：交给服务线程抽取，不在调用方线程跑模型 */
+    public static void enqueueText(Context context, String transcript) {
+        startService(context.getApplicationContext(), "callIngest", 0L, transcript);
+    }
+
+    /** 号码打码：只留前 3 位和后 2 位 */
+    static String mask(String phone) {
+        if (phone == null || phone.isEmpty()) return "";
+        if (phone.length() < 7) return "***";
+        return phone.substring(0, 3) + "****" + phone.substring(phone.length() - 2);
+    }
+
+    /** recorder 表里的 recognition_file 只会是普通路径字符；不匹配就绝不拼进 root 命令 */
+    private static final java.util.regex.Pattern SAFE_PATH =
+            java.util.regex.Pattern.compile("[A-Za-z0-9_./ -]{1,300}");
+
+    /** 读取 RecorderDb 里这段时间的通话行，吸收它的转写文本 → 抽取。只能在服务线程调用。 */
     public static synchronized void ingest(Context context, long sinceMs, Callbacks callbacks) {
         if (!RootCmd.available()) {
             Log.i(TAG, "无 root，跳过通话转写复用");
@@ -128,24 +169,21 @@ public final class CallLink {
 
                 String transcript = "";
                 if (recognitionFile != null && !recognitionFile.isEmpty()) {
-                    String text = RootCmd.exec("cat '" + recognitionFile + "'", 10);
-                    if (text != null) transcript = text.trim();
+                    if (SAFE_PATH.matcher(recognitionFile).matches()) {
+                        String text = RootCmd.exec("cat '" + recognitionFile + "'", 10);
+                        if (text != null) transcript = text.trim();
+                    } else {
+                        Log.w(TAG, "recognition_file 路径不合法，已跳过");
+                    }
                 }
                 Log.i(TAG, "通话行 " + rowId + " audio=" + audioName
-                        + " phone=" + phone + " 转写" + (transcript.isEmpty() ? "未生成" : "已就绪"));
+                        + " phone=" + mask(phone) + " 转写" + (transcript.isEmpty() ? "未生成" : "已就绪"));
                 if (transcript.isEmpty()) continue;
 
                 ingestedIds.add(rowId);
-                Store store = Store.get(context);
-                Model.Session session = store.startSession();
-                Model.Segment segment = new Model.Segment();
-                segment.id = java.util.UUID.randomUUID().toString();
-                segment.startedAt = System.currentTimeMillis();
-                segment.speaker = "call";
-                segment.transcript = "[通话" + (phone.isEmpty() ? "" : " " + phone) + "] " + transcript;
-                segment.state = "done";
-                store.appendReadySegment(session.id, segment);
-                ingestText(context, transcript);
+                context.getSharedPreferences(PREFS, Context.MODE_PRIVATE)
+                        .edit().putStringSet(KEY_INGESTED, new HashSet<>(ingestedIds)).apply();
+                ingestText(context, "[通话 " + mask(phone) + "] ", transcript);
                 ingested++;
             }
             cursor.close();
@@ -157,15 +195,15 @@ public final class CallLink {
         }
     }
 
-    /** 抽取一通电话的转写（真实吸收与调试注入共用） */
-    public static synchronized void ingestText(Context context, String transcript) {
+    /** 把一段已有的通话转写入库并抽取待办/记忆（真实吸收与调试注入共用）。只能在服务线程调用。 */
+    public static synchronized void ingestText(Context context, String prefix, String transcript) {
         Store store = Store.get(context);
         Model.Session session = store.startSession();
         Model.Segment segment = new Model.Segment();
         segment.id = java.util.UUID.randomUUID().toString();
         segment.startedAt = System.currentTimeMillis();
         segment.speaker = "call";
-        segment.transcript = "[通话] " + transcript;
+        segment.transcript = prefix + transcript;
         segment.state = "done";
         store.appendReadySegment(session.id, segment);
 
